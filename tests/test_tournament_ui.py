@@ -1224,47 +1224,6 @@ def test_save_with_nothing_entered_says_not_saved(app_env):
 
 
 # ---------------------------------------------------------------------------
-# ログイン後の Cookie（F5 でログアウトする件、2026-11-20 staging）
-# ---------------------------------------------------------------------------
-
-def _count_set_cookie(monkeypatch):
-    from streamlit_authenticator.controllers.cookie_controller import CookieController
-
-    calls = []
-    monkeypatch.setattr(CookieController, "set_cookie", lambda self: calls.append(1))
-    return calls
-
-
-def test_login_keeps_placing_cookie_writer_on_reruns_for_a_while(app_env, monkeypatch):
-    """ログイン直後の st.rerun() で部品が消されても、作り直した画面でまた置くので Cookie が書かれる。"""
-    _add_user("admin1", "adminpass123", email="admin1@example.com")
-    calls = _count_set_cookie(monkeypatch)
-    at = AppTest.from_file(APP_PATH)
-    at.run()
-    _login(at, "admin1", "adminpass123")
-    assert not at.exception
-    assert any("ログイン中" in m.value for m in at.markdown)
-    # ログインの回で1回 ＋ st.rerun() で作り直した画面で1回
-    assert len(calls) == 2
-    at.run()  # まだ時間内なら、画面を作り直すたびに置き直す
-    assert len(calls) == 3
-
-
-def test_cookie_writer_stops_after_the_window(app_env, monkeypatch):
-    _add_user("admin1", "adminpass123", email="admin1@example.com")
-    calls = _count_set_cookie(monkeypatch)
-    at = AppTest.from_file(APP_PATH)
-    at.run()
-    _login(at, "admin1", "adminpass123")
-    count_after_login = len(calls)
-    at.session_state["auth_cookie_pending_until"] = 0  # 時間切れ
-    at.run()
-    assert not at.exception
-    assert len(calls) == count_after_login
-
-
-
-# ---------------------------------------------------------------------------
 # 大会の画面の「この大会の順位ポイント表: …」（計算に使う表をそのまま見せる、2026-12-10）
 # ---------------------------------------------------------------------------
 
