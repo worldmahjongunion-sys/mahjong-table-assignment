@@ -1221,3 +1221,74 @@ def test_save_with_nothing_entered_says_not_saved(app_env):
     at = _open_admin()
     at.button[_find_button(at, "成績を保存")].click().run()
     assert any("入力した卓がないため、保存していません。" in i.value for i in at.info)
+
+
+# ---------------------------------------------------------------------------
+# 大会の画面の「この大会の順位ポイント表: …」（計算に使う表をそのまま見せる、2026-12-10）
+# ---------------------------------------------------------------------------
+
+def _setup_point_tournament(scoring_config, member_count=4):
+    user_id = _add_user("admin1", "adminpass123", email="admin1@example.com")
+    tenant_id = db.get_user_by_id(user_id)["tenant_id"]
+    tournament_id = db.create_tournament(
+        tenant_id, "水都会", "シーズン", "蛇行", "ポイント", scoring_config, "受付順"
+    )
+    for i in range(member_count):
+        member_id = db.add_member(tenant_id, user_id, f"選手{i}", "")
+        db.add_tournament_member(tournament_id, member_id, i + 1)
+    return tenant_id, tournament_id
+
+
+def _markdown_lines(at):
+    return [md.value for md in at.markdown]
+
+
+def test_per_table_tournament_shows_its_saved_rank_point_table(app_env):
+    _setup_point_tournament({"rank_point_table": [4, 2, 1, 0], "start_point": 30000, "rank_scope": "卓ごと"})
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert "この大会の順位ポイント表（卓ごと・1〜4位）: 4 / 2 / 1 / 0" in _markdown_lines(at)
+
+
+def test_per_table_line_shows_the_table_actually_used_not_the_old_default(app_env):
+    """作成時の初期値 3/1/-1/-3 のまま保存された大会は、そのまま 3 / 1 / -1 / -3 と出る（水都会の件）。"""
+    tenant_id, tournament_id = _setup_point_tournament(dict(POINT_CONFIG))
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert "この大会の順位ポイント表（卓ごと・1〜4位）: 3 / 1 / -1 / -3" in _markdown_lines(at)
+    table = db.get_tournament(tenant_id, tournament_id)["scoring_config"]["rank_point_table"]
+    assert table == [3, 1, -1, -3]
+
+
+def test_overall_tournament_shows_n_to_1_table_when_left_blank(app_env):
+    _setup_point_tournament({"rank_point_table": [3, 1, -1, -3], "start_point": 30000, "rank_scope": "全員まとめて"},
+                            member_count=8)
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert ("この大会の順位ポイント表（全員まとめて・参加8人・N点〜1点）: 8 / 7 / 6 / 5 / 4 / 3 / 2 / 1"
+            in _markdown_lines(at))
+
+
+def test_overall_tournament_shows_hand_entered_table(app_env):
+    _setup_point_tournament({"rank_point_table": [3, 1, -1, -3], "start_point": 30000, "rank_scope": "全員まとめて",
+                             "overall_rank_point_table": [10, 6, 3, 1]})
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert "この大会の順位ポイント表（全員まとめて・参加4人・手入力の表）: 10 / 6 / 3 / 1" in _markdown_lines(at)
+
+
+def test_score_mode_tournament_has_no_rank_point_line(app_env):
+    _setup_admin_with_tournament()
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert not any("この大会の順位ポイント表" in line for line in _markdown_lines(at))

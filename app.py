@@ -268,6 +268,36 @@ def render_scoring_config_inputs(scoring_mode: str, key_prefix: str, defaults: d
     return {"rank_point_table": rank_point_table_input, "start_point": start_point}
 
 
+COVER_SCORING_NOTICE = (
+    "ここは大会には使われません。評価方式（得点評価・ポイント評価）と、順位ポイント表・ウマ表などの設定は、"
+    "大会ごとに行います。下の大会一覧で大会を開き、「大会情報を編集」で設定してください。"
+)
+
+
+def rank_point_table_caption(tournament: dict, member_count: int) -> str | None:
+    """大会の画面に出す「この大会の順位ポイント表: …」の1行（ポイント評価の大会だけ。得点評価はNone）。
+
+    計算（tournament_service.compute_round_totals）が実際に使う表をそのまま見せる。
+    卓ごと: scoring_config の rank_point_table。全員まとめて: overall_point_table_for が返す表
+    （手で直した表が参加人数と合えばそれ、空欄・人数違いなら N点〜1点）。
+    """
+    if tournament["scoring_mode"] != "ポイント":
+        return None
+    scope = tournament_service.get_rank_scope(tournament)
+    if scope == tournament_service.RANK_SCOPE_OVERALL:
+        if not member_count:
+            return "この大会の順位ポイント表（全員まとめて）: 参加メンバーがまだいません（参加人数Nから N点〜1点 を使います）"
+        table = tournament_service.overall_point_table_for(tournament, member_count)
+        source = "手入力の表" if table == tournament["scoring_config"].get("overall_rank_point_table") else "N点〜1点"
+        values = " / ".join(scoring_logic.format_point_value(v) for v in table)
+        return f"この大会の順位ポイント表（全員まとめて・参加{member_count}人・{source}）: {values}"
+    table = tournament["scoring_config"].get("rank_point_table")
+    if not table:
+        return "この大会の順位ポイント表（卓ごと）: 未設定"
+    values = " / ".join(scoring_logic.format_point_value(v) for v in table)
+    return f"この大会の順位ポイント表（卓ごと・1〜4位）: {values}"
+
+
 def render_standings_tie_note(tournament: dict) -> None:
     """累計順位表の下の1行。ポイント方式は同点の並べ方が席決めと違うので、そのことを書いておく。"""
     if tournament["scoring_mode"] == "ポイント":
@@ -1019,115 +1049,14 @@ if not current_user["email_verified"]:
             st.info("確認メールを再送しました。")
     st.stop()
 
-# ---- 表紙画面（評価方式の選択） ----
-# 得点ポイント評価方式実装依頼.md 3.3対応。大会管理・回戦実施画面(Phase 3・4)が
-# まだ無いため、選んだ評価方式と入力値の保存先は今回はst.session_stateのみとする
-# (大会ごとのDB保存はそれぞれのフェーズの実装時に行う)。
+# ---- 評価方式の案内 ----
+# 以前ここにあった表紙画面（評価方式の選択と順位ポイント表・ウマ表の入力）は、Phase 3より前の
+# 仮の画面で、入力値をst.session_stateにしか保存せず、どの大会の計算にも使われていなかった。
+# ここで順位ポイント表を保存しても計算に効かず混乱するため、説明だけに置き換えた（2026-12-10）。
+# 評価方式と、そのパラメータは大会ごとの設定（大会の作成・編集フォーム、scoring_config）。
 st.divider()
 st.subheader("📋 評価方式")
-
-if not st.session_state.get("scoring_mode"):
-    st.write("このアプリでの成績評価方式を選んでください。")
-    col_score, col_points = st.columns(2)
-    with col_score:
-        if st.button("①得点で評価", width="stretch"):
-            st.session_state["scoring_mode"] = "score"
-            st.rerun()
-    with col_points:
-        if st.button("②ポイントで評価", width="stretch"):
-            st.session_state["scoring_mode"] = "points"
-            st.rerun()
-else:
-    scoring_mode = st.session_state["scoring_mode"]
-    scoring_mode_label = "①得点で評価" if scoring_mode == "score" else "②ポイントで評価"
-    st.write(f"現在の評価方式: **{scoring_mode_label}**")
-
-    saved_scoring_config = st.session_state.get("scoring_config", {})
-
-    if scoring_mode == "score":
-        default_uma_table = scoring_logic.DEFAULT_UMA_CONFIG["uma_table"]
-        saved_uma_table = saved_scoring_config.get("uma_table", {})
-        with st.form("scoring_config_score_form"):
-            st.caption(scoring_logic.HUNDREDS_INPUT_HINT)
-            start_point = points_input(
-                "開始点数（持ち点）",
-                saved_scoring_config.get("start_point", scoring_logic.DEFAULT_UMA_CONFIG["start_point"]),
-                "scoring_start_point",
-            )
-            return_point = points_input(
-                "返し点（オカの基準点）",
-                saved_scoring_config.get("return_point", scoring_logic.DEFAULT_UMA_CONFIG["return_point"]),
-                "scoring_return_point",
-            )
-            oka = points_input(
-                "オカ（0人浮き時にトップへ加算する額）",
-                saved_scoring_config.get("oka", scoring_logic.DEFAULT_UMA_CONFIG["oka"]),
-                "scoring_oka",
-            )
-            tobi_amount = points_input(
-                "飛び賞額（0なら飛び賞なし）",
-                saved_scoring_config.get("tobi_amount", 0),
-                "scoring_tobi_amount",
-                min_points=0,
-            )
-
-            st.caption("ウマ表（浮き人数別・4着分の順位点）")
-            uma_table_input = {}
-            for floating_count in (1, 2, 3):
-                st.write(f"{floating_count}人浮き")
-                default_row = saved_uma_table.get(floating_count, default_uma_table[floating_count])
-                cols = st.columns(4)
-                row = []
-                for i, col in enumerate(cols):
-                    with col:
-                        row.append(
-                            points_input(
-                                f"{i + 1}着",
-                                default_row[i],
-                                f"uma_{floating_count}_{i}",
-                            )
-                        )
-                uma_table_input[floating_count] = row
-
-            score_submitted = st.form_submit_button("設定を保存", key="scoring_score_submit")
-            if score_submitted:
-                submitted_config = {
-                    "start_point": start_point,
-                    "return_point": return_point,
-                    "oka": oka,
-                    "tobi_amount": tobi_amount,
-                    "uma_table": uma_table_input,
-                }
-                if scoring_logic.scoring_config_points_out_of_range(submitted_config):
-                    st.error(scoring_logic.HUNDREDS_OUT_OF_RANGE_MESSAGE)
-                else:
-                    st.session_state["scoring_config"] = submitted_config
-                    st.success("設定を保存しました。")
-    else:
-        default_rank_point_table = saved_scoring_config.get(
-            "rank_point_table", scoring_logic.DEFAULT_RANK_POINT_TABLE
-        )
-        with st.form("scoring_config_points_form"):
-            st.caption("順位ポイント表（1〜4位）")
-            cols = st.columns(4)
-            rank_point_table_input = []
-            for i, col in enumerate(cols):
-                with col:
-                    rank_point_table_input.append(
-                        st.number_input(
-                            f"{i + 1}位",
-                            value=default_rank_point_table[i],
-                            key=f"rank_point_{i}",
-                        )
-                    )
-            points_submitted = st.form_submit_button("設定を保存", key="scoring_points_submit")
-            if points_submitted:
-                st.session_state["scoring_config"] = {"rank_point_table": rank_point_table_input}
-                st.success("設定を保存しました。")
-
-    if st.button("評価方式を選び直す"):
-        st.session_state["scoring_mode"] = None
-        st.rerun()
+st.info(COVER_SCORING_NOTICE)
 
 # ---- 運営専用画面 ----
 # is_operator は OPERATOR_USERNAMES（環境変数/secrets）に載っているユーザー名だけが
@@ -1433,6 +1362,11 @@ for tournament in tournaments:
             f"種別: {tournament['kind']} / 選手番号採番: {tournament['numbering_method']} / "
             f"期間: {tournament['start_date'] or '未設定'}〜{tournament['end_date'] or '未設定'}"
         )
+        rank_point_caption = rank_point_table_caption(
+            tournament, len(db.get_tournament_members(tournament_id))
+        )
+        if rank_point_caption:
+            st.write(rank_point_caption)
 
         # ---- 編集・削除 ----
         if is_admin:
