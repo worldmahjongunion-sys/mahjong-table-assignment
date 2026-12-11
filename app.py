@@ -1,7 +1,6 @@
 import os
 import secrets
 import smtplib
-import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
 
@@ -10,8 +9,10 @@ import stripe
 import streamlit as st
 import streamlit_authenticator as stauth
 
+import auth_cookie
 import db
 import exports
+import monitor_view
 import scoring_logic
 import tournament_service
 from table_logic import position_sort_key
@@ -46,6 +47,14 @@ st.iframe(
 )
 
 db.init_db()
+
+# ---- 大会モニター画面（TV表示用・閲覧専用。仕様書.md 3.9） ----
+# 見出し・ゲスト画面・ログインより前に判定してst.stop()し、入力のあるコードを一切実行させない。
+# guest と両方付いたURLでも、入力できない方（モニター）にする。
+if "monitor" in st.query_params:
+    st.set_page_config(page_title="大会モニター", layout="wide", initial_sidebar_state="collapsed")
+    monitor_view.render_monitor_view(st.query_params.get("monitor", ""))
+    st.stop()
 
 # ログイン試行のタイミング差から既存ユーザー名かどうかを推測されないよう、
 # ユーザーが存在しない場合もこのダミーハッシュ相手にbcrypt検証を行い、
@@ -257,6 +266,36 @@ def render_scoring_config_inputs(scoring_mode: str, key_prefix: str, defaults: d
         f"{key_prefix}_start_point",
     )
     return {"rank_point_table": rank_point_table_input, "start_point": start_point}
+
+
+COVER_SCORING_NOTICE = (
+    "ここは大会には使われません。評価方式（得点評価・ポイント評価）と、順位ポイント表・ウマ表などの設定は、"
+    "大会ごとに行います。下の大会一覧で大会を開き、「大会情報を編集」で設定してください。"
+)
+
+
+def rank_point_table_caption(tournament: dict, member_count: int) -> str | None:
+    """大会の画面に出す「この大会の順位ポイント表: …」の1行（ポイント評価の大会だけ。得点評価はNone）。
+
+    計算（tournament_service.compute_round_totals）が実際に使う表をそのまま見せる。
+    卓ごと: scoring_config の rank_point_table。全員まとめて: overall_point_table_for が返す表
+    （手で直した表が参加人数と合えばそれ、空欄・人数違いなら N点〜1点）。
+    """
+    if tournament["scoring_mode"] != "ポイント":
+        return None
+    scope = tournament_service.get_rank_scope(tournament)
+    if scope == tournament_service.RANK_SCOPE_OVERALL:
+        if not member_count:
+            return "この大会の順位ポイント表（全員まとめて）: 参加メンバーがまだいません（参加人数Nから N点〜1点 を使います）"
+        table = tournament_service.overall_point_table_for(tournament, member_count)
+        source = "手入力の表" if table == tournament["scoring_config"].get("overall_rank_point_table") else "N点〜1点"
+        values = " / ".join(scoring_logic.format_point_value(v) for v in table)
+        return f"この大会の順位ポイント表（全員まとめて・参加{member_count}人・{source}）: {values}"
+    table = tournament["scoring_config"].get("rank_point_table")
+    if not table:
+        return "この大会の順位ポイント表（卓ごと）: 未設定"
+    values = " / ".join(scoring_logic.format_point_value(v) for v in table)
+    return f"この大会の順位ポイント表（卓ごと・1〜4位）: {values}"
 
 
 def render_standings_tie_note(tournament: dict) -> None:
@@ -549,16 +588,6 @@ def get_optional_setting(env_var: str, secrets_key: str, default: str | None = N
         return default
 
 
-def build_credentials() -> dict:
-    users = db.get_all_users()
-    return {
-        "usernames": {
-            u["username"]: {"name": u["username"], "password": u["password_hash"]}
-            for u in users
-        }
-    }
-
-
 APP_BASE_URL = get_optional_setting("APP_BASE_URL", "app_base_url", "http://localhost:8501").rstrip("/")
 
 # 運営（自分）専用の管理画面にアクセスできるユーザー名の一覧。
@@ -689,30 +718,23 @@ if checkout_status == "cancel":
     st.stop()
 
 # ---- 通常のログイン／サインアップ ----
-AUTH_COOKIE_REWRITE_SECONDS = 15  # ログイン後、Cookie を書かせる部品を置き直す時間
 auth_cookie_name = get_auth_setting("AUTH_COOKIE_NAME", "cookie_name")
 auth_cookie_key = get_auth_setting("AUTH_COOKIE_KEY", "cookie_key")
 auth_invite_code = get_auth_setting("AUTH_INVITE_CODE", "invite_code")
-
-authenticator = stauth.Authenticate(
-    build_credentials(),
-    auth_cookie_name,
-    auth_cookie_key,
-    cookie_expiry_days=30,
-    auto_hash=False,
-)
 
 # streamlit-authenticatorの標準ログイン(authenticator.login())は使わず、
 # 自前でフォームと認証チェックを実装している。理由:
 # - 標準実装の総当たり対策(max_login_attempts)は、認証情報の辞書を毎リラン
 #   再構築しているためリランをまたいで失敗回数を保持できず機能しない
 # - 入力されたユーザー名を受け取れないと、ユーザー名単位のレート制限が組めない
-# Cookie経由の自動ログインとログアウトは引き続きauthenticatorに任せる。
+# stauth.Authenticate も使わない（作るだけで Cookie の部品が置かれ、その再実行要求で
+# ボタンの処理が打ち切られるため。auth_cookie.py 参照）。使うのは stauth.Hasher だけ。
 
+cookie_expired = False
 if not st.session_state.get("authentication_status"):
-    cookie_token = authenticator.cookie_controller.get_cookie()
-    if cookie_token and "username" in cookie_token:
-        cookie_user = db.get_user_by_username(cookie_token["username"])
+    cookie_username = auth_cookie.read_username(auth_cookie_name, auth_cookie_key)
+    if cookie_username:
+        cookie_user = db.get_user_by_username(cookie_username)
         if cookie_user:
             st.session_state["authentication_status"] = True
             st.session_state["username"] = cookie_user["username"]
@@ -720,8 +742,12 @@ if not st.session_state.get("authentication_status"):
         else:
             # 保存された自動ログイン用Cookieが、存在しないユーザー名を指している場合
             # （DBリセットやアカウント削除後の古いCookieなど）。Cookieを破棄する。
-            authenticator.cookie_controller.delete_cookie()
-            st.warning("ログイン情報の有効期限が切れました。もう一度ログインしてください。")
+            auth_cookie.request_delete(auth_cookie_name)
+            cookie_expired = True
+
+auth_cookie.render()
+if cookie_expired:
+    st.warning("ログイン情報の有効期限が切れました。もう一度ログインしてください。")
 
 if not st.session_state.get("authentication_status"):
     with st.form("login_form"):
@@ -748,8 +774,7 @@ if not st.session_state.get("authentication_status"):
                 st.session_state["authentication_status"] = True
                 st.session_state["username"] = login_user["username"]
                 st.session_state["name"] = login_user["username"]
-                authenticator.cookie_controller.set_cookie()
-                st.session_state["auth_cookie_pending_until"] = time.time() + AUTH_COOKIE_REWRITE_SECONDS
+                auth_cookie.request_write(auth_cookie_name, auth_cookie_key, login_user["username"])
                 db.record_audit_log(
                     action="login",
                     tenant_id=login_user["tenant_id"],
@@ -762,12 +787,6 @@ if not st.session_state.get("authentication_status"):
                 st.session_state["authentication_status"] = False
 
 auth_status = st.session_state.get("authentication_status")
-
-# ログイン直後の st.rerun() で、Cookie を書かせる部品（ブラウザ側で動く）が動く前に消され、
-# Cookie が書かれず F5 でログアウトしていた（通信に遅れがあると毎回。2026-11-20 staging）。
-# ログインからしばらくは、画面を作り直すたびに部品を置き直して、書き込みが終わるまで残す。
-if auth_status and st.session_state.get("auth_cookie_pending_until", 0) > time.time():
-    authenticator.cookie_controller.set_cookie()
 
 if auth_status is False:
     st.error("ユーザー名またはパスワードが違います。")
@@ -888,6 +907,15 @@ if not auth_status:
 
 # ---- ここから先はログイン済みユーザーのみ ----
 
+
+def log_out() -> None:
+    # on_click で画面を作る前に呼ばれるので、押した回のうちにログイン画面になり Cookie も消える
+    st.session_state["logout"] = True
+    for key in ("name", "username", "authentication_status"):
+        st.session_state[key] = None
+    auth_cookie.request_delete(auth_cookie_name)
+
+
 current_user = db.get_user_by_username(st.session_state["username"])
 if current_user is None:
     st.error("ユーザー情報の取得に失敗しました。再度ログインしてください。")
@@ -901,7 +929,7 @@ is_operator = current_user["username"] in OPERATOR_USERNAMES
 
 with st.sidebar:
     st.write(f"ログイン中: {st.session_state['name']}（{role_label}）")
-    authenticator.logout("ログアウト", location="sidebar")
+    st.button("ログアウト", key="Logout", on_click=log_out)
 
     if is_admin:
         with st.expander("メンバーを招待する"):
@@ -1021,115 +1049,14 @@ if not current_user["email_verified"]:
             st.info("確認メールを再送しました。")
     st.stop()
 
-# ---- 表紙画面（評価方式の選択） ----
-# 得点ポイント評価方式実装依頼.md 3.3対応。大会管理・回戦実施画面(Phase 3・4)が
-# まだ無いため、選んだ評価方式と入力値の保存先は今回はst.session_stateのみとする
-# (大会ごとのDB保存はそれぞれのフェーズの実装時に行う)。
+# ---- 評価方式の案内 ----
+# 以前ここにあった表紙画面（評価方式の選択と順位ポイント表・ウマ表の入力）は、Phase 3より前の
+# 仮の画面で、入力値をst.session_stateにしか保存せず、どの大会の計算にも使われていなかった。
+# ここで順位ポイント表を保存しても計算に効かず混乱するため、説明だけに置き換えた（2026-12-10）。
+# 評価方式と、そのパラメータは大会ごとの設定（大会の作成・編集フォーム、scoring_config）。
 st.divider()
 st.subheader("📋 評価方式")
-
-if not st.session_state.get("scoring_mode"):
-    st.write("このアプリでの成績評価方式を選んでください。")
-    col_score, col_points = st.columns(2)
-    with col_score:
-        if st.button("①得点で評価", width="stretch"):
-            st.session_state["scoring_mode"] = "score"
-            st.rerun()
-    with col_points:
-        if st.button("②ポイントで評価", width="stretch"):
-            st.session_state["scoring_mode"] = "points"
-            st.rerun()
-else:
-    scoring_mode = st.session_state["scoring_mode"]
-    scoring_mode_label = "①得点で評価" if scoring_mode == "score" else "②ポイントで評価"
-    st.write(f"現在の評価方式: **{scoring_mode_label}**")
-
-    saved_scoring_config = st.session_state.get("scoring_config", {})
-
-    if scoring_mode == "score":
-        default_uma_table = scoring_logic.DEFAULT_UMA_CONFIG["uma_table"]
-        saved_uma_table = saved_scoring_config.get("uma_table", {})
-        with st.form("scoring_config_score_form"):
-            st.caption(scoring_logic.HUNDREDS_INPUT_HINT)
-            start_point = points_input(
-                "開始点数（持ち点）",
-                saved_scoring_config.get("start_point", scoring_logic.DEFAULT_UMA_CONFIG["start_point"]),
-                "scoring_start_point",
-            )
-            return_point = points_input(
-                "返し点（オカの基準点）",
-                saved_scoring_config.get("return_point", scoring_logic.DEFAULT_UMA_CONFIG["return_point"]),
-                "scoring_return_point",
-            )
-            oka = points_input(
-                "オカ（0人浮き時にトップへ加算する額）",
-                saved_scoring_config.get("oka", scoring_logic.DEFAULT_UMA_CONFIG["oka"]),
-                "scoring_oka",
-            )
-            tobi_amount = points_input(
-                "飛び賞額（0なら飛び賞なし）",
-                saved_scoring_config.get("tobi_amount", 0),
-                "scoring_tobi_amount",
-                min_points=0,
-            )
-
-            st.caption("ウマ表（浮き人数別・4着分の順位点）")
-            uma_table_input = {}
-            for floating_count in (1, 2, 3):
-                st.write(f"{floating_count}人浮き")
-                default_row = saved_uma_table.get(floating_count, default_uma_table[floating_count])
-                cols = st.columns(4)
-                row = []
-                for i, col in enumerate(cols):
-                    with col:
-                        row.append(
-                            points_input(
-                                f"{i + 1}着",
-                                default_row[i],
-                                f"uma_{floating_count}_{i}",
-                            )
-                        )
-                uma_table_input[floating_count] = row
-
-            score_submitted = st.form_submit_button("設定を保存", key="scoring_score_submit")
-            if score_submitted:
-                submitted_config = {
-                    "start_point": start_point,
-                    "return_point": return_point,
-                    "oka": oka,
-                    "tobi_amount": tobi_amount,
-                    "uma_table": uma_table_input,
-                }
-                if scoring_logic.scoring_config_points_out_of_range(submitted_config):
-                    st.error(scoring_logic.HUNDREDS_OUT_OF_RANGE_MESSAGE)
-                else:
-                    st.session_state["scoring_config"] = submitted_config
-                    st.success("設定を保存しました。")
-    else:
-        default_rank_point_table = saved_scoring_config.get(
-            "rank_point_table", scoring_logic.DEFAULT_RANK_POINT_TABLE
-        )
-        with st.form("scoring_config_points_form"):
-            st.caption("順位ポイント表（1〜4位）")
-            cols = st.columns(4)
-            rank_point_table_input = []
-            for i, col in enumerate(cols):
-                with col:
-                    rank_point_table_input.append(
-                        st.number_input(
-                            f"{i + 1}位",
-                            value=default_rank_point_table[i],
-                            key=f"rank_point_{i}",
-                        )
-                    )
-            points_submitted = st.form_submit_button("設定を保存", key="scoring_points_submit")
-            if points_submitted:
-                st.session_state["scoring_config"] = {"rank_point_table": rank_point_table_input}
-                st.success("設定を保存しました。")
-
-    if st.button("評価方式を選び直す"):
-        st.session_state["scoring_mode"] = None
-        st.rerun()
+st.info(COVER_SCORING_NOTICE)
 
 # ---- 運営専用画面 ----
 # is_operator は OPERATOR_USERNAMES（環境変数/secrets）に載っているユーザー名だけが
@@ -1435,6 +1362,11 @@ for tournament in tournaments:
             f"種別: {tournament['kind']} / 選手番号採番: {tournament['numbering_method']} / "
             f"期間: {tournament['start_date'] or '未設定'}〜{tournament['end_date'] or '未設定'}"
         )
+        rank_point_caption = rank_point_table_caption(
+            tournament, len(db.get_tournament_members(tournament_id))
+        )
+        if rank_point_caption:
+            st.write(rank_point_caption)
 
         # ---- 編集・削除 ----
         if is_admin:
@@ -1992,10 +1924,19 @@ for tournament in tournaments:
                 raw_token = st.session_state.get(guest_token_key)
                 if raw_token:
                     st.code(f"{APP_BASE_URL}/?guest={raw_token}")
+                    # 別のセッションで再発行・無効化されていたら、使えないモニターのリンクは出さない
+                    linked = db.get_tournament_by_guest_token(raw_token)
+                    if linked and linked["id"] == tournament_id:
+                        st.caption("大会モニター画面のリンク（TV表示用・入力不可。再発行・無効化すると見られなくなります）")
+                        st.code(f"{APP_BASE_URL}/?monitor={raw_token}")
                 else:
                     st.caption(
                         "このブラウザセッションで発行したリンクではないため、文字列は再表示できません"
                         "（生トークンはDBに保存していません）。共有し忘れた場合は下から再発行してください。"
+                    )
+                    st.caption(
+                        "大会モニター画面（TV表示用）は、控えてあるゲスト用リンクの `?guest=` を "
+                        "`?monitor=` に変えると開けます（再発行は不要です）。"
                     )
                 link_action_cols = st.columns(2)
                 if link_action_cols[0].button("リンクを再発行する（旧リンクは失効）", key=f"reissue_guest_link_{tournament_id}"):

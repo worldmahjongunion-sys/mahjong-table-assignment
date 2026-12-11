@@ -1224,41 +1224,71 @@ def test_save_with_nothing_entered_says_not_saved(app_env):
 
 
 # ---------------------------------------------------------------------------
-# ログイン後の Cookie（F5 でログアウトする件、2026-11-20 staging）
+# 大会の画面の「この大会の順位ポイント表: …」（計算に使う表をそのまま見せる、2026-12-10）
 # ---------------------------------------------------------------------------
 
-def _count_set_cookie(monkeypatch):
-    from streamlit_authenticator.controllers.cookie_controller import CookieController
+def _setup_point_tournament(scoring_config, member_count=4):
+    user_id = _add_user("admin1", "adminpass123", email="admin1@example.com")
+    tenant_id = db.get_user_by_id(user_id)["tenant_id"]
+    tournament_id = db.create_tournament(
+        tenant_id, "水都会", "シーズン", "蛇行", "ポイント", scoring_config, "受付順"
+    )
+    for i in range(member_count):
+        member_id = db.add_member(tenant_id, user_id, f"選手{i}", "")
+        db.add_tournament_member(tournament_id, member_id, i + 1)
+    return tenant_id, tournament_id
 
-    calls = []
-    monkeypatch.setattr(CookieController, "set_cookie", lambda self: calls.append(1))
-    return calls
+
+def _markdown_lines(at):
+    return [md.value for md in at.markdown]
 
 
-def test_login_keeps_placing_cookie_writer_on_reruns_for_a_while(app_env, monkeypatch):
-    """ログイン直後の st.rerun() で部品が消されても、作り直した画面でまた置くので Cookie が書かれる。"""
-    _add_user("admin1", "adminpass123", email="admin1@example.com")
-    calls = _count_set_cookie(monkeypatch)
-    at = AppTest.from_file(APP_PATH)
-    at.run()
-    _login(at, "admin1", "adminpass123")
+def test_per_table_tournament_shows_its_saved_rank_point_table(app_env):
+    _setup_point_tournament({"rank_point_table": [4, 2, 1, 0], "start_point": 30000, "rank_scope": "卓ごと"})
+
+    at = _open_admin()
+
     assert not at.exception
-    assert any("ログイン中" in m.value for m in at.markdown)
-    # ログインの回で1回 ＋ st.rerun() で作り直した画面で1回
-    assert len(calls) == 2
-    at.run()  # まだ時間内なら、画面を作り直すたびに置き直す
-    assert len(calls) == 3
+    assert "この大会の順位ポイント表（卓ごと・1〜4位）: 4 / 2 / 1 / 0" in _markdown_lines(at)
 
 
-def test_cookie_writer_stops_after_the_window(app_env, monkeypatch):
-    _add_user("admin1", "adminpass123", email="admin1@example.com")
-    calls = _count_set_cookie(monkeypatch)
-    at = AppTest.from_file(APP_PATH)
-    at.run()
-    _login(at, "admin1", "adminpass123")
-    count_after_login = len(calls)
-    at.session_state["auth_cookie_pending_until"] = 0  # 時間切れ
-    at.run()
+def test_per_table_line_shows_the_table_actually_used_not_the_old_default(app_env):
+    """作成時の初期値 3/1/-1/-3 のまま保存された大会は、そのまま 3 / 1 / -1 / -3 と出る（水都会の件）。"""
+    tenant_id, tournament_id = _setup_point_tournament(dict(POINT_CONFIG))
+
+    at = _open_admin()
+
     assert not at.exception
-    assert len(calls) == count_after_login
+    assert "この大会の順位ポイント表（卓ごと・1〜4位）: 3 / 1 / -1 / -3" in _markdown_lines(at)
+    table = db.get_tournament(tenant_id, tournament_id)["scoring_config"]["rank_point_table"]
+    assert table == [3, 1, -1, -3]
 
+
+def test_overall_tournament_shows_n_to_1_table_when_left_blank(app_env):
+    _setup_point_tournament({"rank_point_table": [3, 1, -1, -3], "start_point": 30000, "rank_scope": "全員まとめて"},
+                            member_count=8)
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert ("この大会の順位ポイント表（全員まとめて・参加8人・N点〜1点）: 8 / 7 / 6 / 5 / 4 / 3 / 2 / 1"
+            in _markdown_lines(at))
+
+
+def test_overall_tournament_shows_hand_entered_table(app_env):
+    _setup_point_tournament({"rank_point_table": [3, 1, -1, -3], "start_point": 30000, "rank_scope": "全員まとめて",
+                             "overall_rank_point_table": [10, 6, 3, 1]})
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert "この大会の順位ポイント表（全員まとめて・参加4人・手入力の表）: 10 / 6 / 3 / 1" in _markdown_lines(at)
+
+
+def test_score_mode_tournament_has_no_rank_point_line(app_env):
+    _setup_admin_with_tournament()
+
+    at = _open_admin()
+
+    assert not at.exception
+    assert not any("この大会の順位ポイント表" in line for line in _markdown_lines(at))
